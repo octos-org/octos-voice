@@ -1,17 +1,27 @@
 [package]
 name = "octos-voice"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.85.0"
+rust-version = "1.85"
 license = "Apache-2.0"
-description = "Voice (TTS/STT) MCP server for Octos"
+description = "Standalone Voice (TTS/STT) MCP server for Octos (OpenAI-compatible + local endpoints)"
 repository = "https://github.com/octos-org/octos-voice"
 
-[dependencies]
-base64 = "0.22"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-serde_json = "1"
+[[bin]]
+name = "octos-voice"
+path = "src/main.rs"
 
-[profile.release]
-strip = true
-lto = "thin"
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+eyre = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints.rust]
+unsafe_code = "forbid"

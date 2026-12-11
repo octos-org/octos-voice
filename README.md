@@ -1,31 +1,48 @@
 # octos-voice
 
-Speech to text and text to speech for [Octos](https://github.com/octos-org/octos), as a standalone
-[MCP](https://modelcontextprotocol.io) server. Install it only if you want voice.
+Standalone **Voice (TTS/STT) MCP Server** (stdio + HTTP) for [Octos](https://github.com/octos-org/octos). Works with any **OpenAI-compatible** audio API as well as **local speech endpoints** (`ASR_API_URL`, `OMINIX_API_URL`, or macOS `say`).
 
-## Install
+## Install & Attach to Octos
 
-```sh
+```bash
 cargo install --git https://github.com/octos-org/octos-voice
 octos mcp add voice -- octos-voice
 ```
 
-Copy `SKILL.md` into your skills folder if you want the agent to get usage notes.
+## Standalone HTTP MCP Mode
 
-## Backends
+```bash
+octos-voice --http 127.0.0.1:8095
+```
 
-| Environment | Effect |
+Exposes JSON-RPC 2.0 MCP at `POST /mcp` and a health probe at `GET /health`.
+
+## Backend Configuration
+
+### OpenAI-Compatible Endpoints (Cloud or Self-Hosted e.g. Kokoro / Speaches / Whisper)
+
+| Env Var | Default | Description |
+|---|---|---|
+| `TTS_API_URL` | `${OPENAI_BASE_URL}/v1/audio/speech` | OpenAI-compatible TTS endpoint |
+| `STT_API_URL` | `${OPENAI_BASE_URL}/v1/audio/transcriptions` | OpenAI-compatible multipart STT endpoint |
+| `OPENAI_BASE_URL` | `https://api.openai.com` | Base URL when `OPENAI_API_KEY` is set |
+| `OPENAI_API_KEY` | — | Bearer token (optional for unauthenticated local OpenAI-compatible servers) |
+| `VOICE_TTS_MODEL` | `gpt-4o-mini-tts` | Default TTS model |
+| `VOICE_STT_MODEL` | `whisper-1` | Default STT model |
+| `VOICE_DEFAULT_SPEAKER` | `alloy` (OpenAI) / `vivian` (OminiX) | Default voice/speaker |
+
+### Local OminiX / Custom JSON ASR Endpoints
+
+| Env Var | Description |
 |---|---|
-| `ASR_API_URL` | Speech to text through any service with `POST /v1/audio/transcriptions` (JSON body: base64 `file`, `language`). Without it, OminiX Qwen3 ASR is used. |
-| `OMINIX_API_URL` | OminiX for TTS, ASR and model management. Otherwise `~/.ominix/api_url`, then ports 9090, 8080, 8081 are tried. |
-| `OCTOS_WORK_DIR` | Where synthesized audio is written (default: current directory). |
+| `ASR_API_URL` | Local JSON base64 ASR server (`POST /v1/audio/transcriptions`) |
+| `OMINIX_API_URL` | Local OminiX server (or `~/.ominix/api_url`) |
+| `OCTOS_WORK_DIR` | Directory where synthesized audio files are saved (default: current directory) |
 
-Without OminiX, `voice_synthesize` uses the macOS `say` command.
+## MCP Tools
 
-## Tools
-
-`voice_transcribe`, `voice_synthesize`, `list_models`, `download_model`, `load_model`, `unload_model`.
-
-## License
-
-Apache-2.0
+| Tool | Description |
+|---|---|
+| `voice_transcribe` | Transcribe an audio file to text |
+| `voice_synthesize` | Synthesize text into an audio file and return its path |
+| `voice_status` | Show configured TTS/STT backends and preset voices |

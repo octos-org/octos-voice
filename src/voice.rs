@@ -1,383 +1,411 @@
-//! Speech backends.
-//!
-//! - Speech to text: `ASR_API_URL` (any service speaking the Octos JSON
-//!   contract at `POST /v1/audio/transcriptions`), else OminiX Qwen3 ASR.
-//! - Text to speech: OminiX Qwen3 TTS, else the macOS `say` command.
-//! - OminiX is found through `OMINIX_API_URL`, `~/.ominix/api_url`, or the
-//!   first healthy default port (9090, 8080, 8081).
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
-use reqwest::blocking::Client;
+use eyre::{Result, WrapErr, bail};
+use reqwest::multipart::{Form, Part};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
 
-pub const PRESET_VOICES: &str =
-    "vivian, serena, ryan, aiden, eric, dylan, uncle_fu, ono_anna, sohee";
-const DEFAULT_PORTS: &[&str] = &[
-    "http://localhost:9090",
-    "http://localhost:8080",
-    "http://localhost:8081",
+pub const OPENAI_VOICES: &[&str] = &[
+    "alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer",
 ];
-const MAX_AUDIO_BYTES: u64 = 100_000_000;
-const MIN_AUDIO_BYTES: usize = 256;
+pub const OMINIX_VOICES: &[&str] = &[
+    "vivian", "serena", "ryan", "aiden", "eric", "dylan", "uncle_fu", "ono_anna", "sohee",
+];
 
-fn client() -> Client {
-    // No overall timeout: long text can take minutes to synthesize.
-    Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .build()
-        .expect("HTTP client")
+const MAX_AUDIO_BYTES: u64 = 100 * 1024 * 1024;
+const MIN_AUDIO_BYTES: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct VoiceConfig {
+    pub tts_url: Option<String>,
+    pub stt_url: Option<String>,
+    pub api_key: Option<String>,
+    pub asr_json_url: Option<String>,
+    pub ominix_url: Option<String>,
+    pub tts_model: String,
+    pub stt_model: String,
+    pub default_voice: Option<String>,
+    pub work_dir: PathBuf,
 }
 
-fn base_url(value: &str) -> Option<String> {
-    let url = value.trim().trim_end_matches('/');
-    (!url.is_empty()).then(|| url.to_string())
-}
+impl VoiceConfig {
+    pub fn from_env() -> Self {
+        let api_key = env_non_empty("VOICE_API_KEY").or_else(|| env_non_empty("OPENAI_API_KEY"));
+        let openai_base = env_non_empty("OPENAI_BASE_URL").or_else(|| {
+            api_key
+                .as_ref()
+                .map(|_| "https://api.openai.com".to_string())
+        });
 
-fn env_url(name: &str) -> Option<String> {
-    std::env::var(name).ok().and_then(|v| base_url(&v))
-}
+        let tts_url = env_non_empty("TTS_API_URL")
+            .or_else(|| openai_base.as_ref().map(|b| join_v1(b, "/v1/audio/speech")));
+        let stt_url = env_non_empty("STT_API_URL").or_else(|| {
+            openai_base
+                .as_ref()
+                .map(|b| join_v1(b, "/v1/audio/transcriptions"))
+        });
+        let asr_json_url = env_non_empty("ASR_API_URL");
+        let ominix_url = discover_ominix_url();
+        let tts_model =
+            env_non_empty("VOICE_TTS_MODEL").unwrap_or_else(|| "gpt-4o-mini-tts".to_string());
+        let stt_model = env_non_empty("VOICE_STT_MODEL").unwrap_or_else(|| "whisper-1".to_string());
+        let default_voice = env_non_empty("VOICE_DEFAULT_SPEAKER");
+        let work_dir = env_non_empty("OCTOS_WORK_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-/// The OminiX API: explicit configuration wins, else probe the default ports.
-fn ominix(client: &Client) -> Option<String> {
-    env_url("OMINIX_API_URL")
-        .or_else(|| {
-            let home = std::env::var_os("HOME")?;
-            let file = Path::new(&home).join(".ominix/api_url");
-            base_url(&std::fs::read_to_string(file).ok()?)
+        Self {
+            tts_url,
+            stt_url,
+            api_key,
+            asr_json_url,
+            ominix_url,
+            tts_model,
+            stt_model,
+            default_voice,
+            work_dir,
+        }
+    }
+
+    pub fn status_summary(&self) -> Value {
+        let stt_backend = if let Some(ref url) = self.stt_url {
+            format!("openai-compatible ({url})")
+        } else if let Some(ref url) = self.asr_json_url {
+            format!("local-asr ({url})")
+        } else if let Some(ref url) = self.ominix_url {
+            format!("ominix ({url})")
+        } else {
+            "unconfigured".to_string()
+        };
+
+        let tts_backend = if let Some(ref url) = self.tts_url {
+            format!("openai-compatible ({url})")
+        } else if let Some(ref url) = self.ominix_url {
+            format!("ominix ({url})")
+        } else if cfg!(target_os = "macos") {
+            "macos-say".to_string()
+        } else {
+            "unconfigured".to_string()
+        };
+
+        json!({
+            "stt_backend": stt_backend,
+            "tts_backend": tts_backend,
+            "api_key_configured": self.api_key.is_some(),
+            "tts_model": self.tts_model,
+            "stt_model": self.stt_model,
+            "work_dir": self.work_dir.display().to_string(),
+            "openai_voices": OPENAI_VOICES,
+            "ominix_voices": OMINIX_VOICES,
         })
-        .or_else(|| {
-            DEFAULT_PORTS.iter().find_map(|url| {
-                let healthy = client
-                    .get(format!("{url}/health"))
-                    .timeout(Duration::from_millis(500))
-                    .send()
-                    .is_ok_and(|r| r.status().is_success());
-                healthy.then(|| url.to_string())
-            })
-        })
-}
-
-fn require_ominix(client: &Client) -> Result<String, String> {
-    let url = ominix(client).ok_or(
-        "OminiX is not reachable (OMINIX_API_URL, ~/.ominix/api_url, ports 9090/8080/8081). \
-         Start it with: ominix-api --port 8080",
-    )?;
-    // OminiX serves one request at a time, so /health can wait behind a job.
-    match client
-        .get(format!("{url}/health"))
-        .timeout(Duration::from_secs(60))
-        .send()
-    {
-        Ok(r) if r.status().is_success() => Ok(url),
-        Ok(r) => Err(format!("OminiX at {url} answered HTTP {}", r.status())),
-        Err(e) => Err(format!("cannot reach OminiX at {url}: {e}")),
     }
 }
 
-fn text(args: &Value, key: &str) -> Option<String> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+#[derive(Debug, Deserialize)]
+pub struct TranscribeArgs {
+    pub audio_path: String,
+    pub language: Option<String>,
+    pub model: Option<String>,
 }
 
-fn required(args: &Value, key: &str) -> Result<String, String> {
-    text(args, key).ok_or_else(|| format!("'{key}' is required"))
+#[derive(Debug, Deserialize)]
+pub struct SynthesizeArgs {
+    pub text: String,
+    pub voice: Option<String>,
+    pub model: Option<String>,
+    pub format: Option<String>,
+    pub speed: Option<f64>,
+    pub output_path: Option<String>,
+}
+
+pub async fn transcribe(cfg: &VoiceConfig, args: TranscribeArgs) -> Result<String> {
+    let path = Path::new(args.audio_path.trim());
+    let meta = tokio::fs::metadata(path)
+        .await
+        .wrap_err_with(|| format!("cannot read audio file {}", path.display()))?;
+    if meta.len() == 0 || meta.len() > MAX_AUDIO_BYTES {
+        bail!(
+            "audio file size {} bytes out of bounds (1..={MAX_AUDIO_BYTES})",
+            meta.len()
+        );
+    }
+    let bytes = tokio::fs::read(path).await?;
+    let client = http_client()?;
+
+    if let Some(ref stt_url) = cfg.stt_url {
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("audio.wav")
+            .to_string();
+        let model = args
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.stt_model)
+            .to_string();
+
+        let mut form = Form::new()
+            .text("model", model)
+            .part("file", Part::bytes(bytes).file_name(filename));
+        if let Some(ref lang) = args.language
+            && !lang.trim().is_empty()
+        {
+            form = form.text("language", lang.trim().to_string());
+        }
+
+        let mut req = client.post(stt_url).multipart(form);
+        if let Some(ref key) = cfg.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("STT endpoint {stt_url} failed ({status}): {}", short(&body));
+        }
+        return Ok(extract_transcript(&body));
+    }
+
+    if let Some(base) = cfg.asr_json_url.as_ref().or(cfg.ominix_url.as_ref()) {
+        let endpoint = join_v1(base, "/v1/audio/transcriptions");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let mut payload = json!({ "file": b64 });
+        if let Some(ref lang) = args.language
+            && !lang.trim().is_empty()
+        {
+            payload["language"] = json!(lang.trim());
+        }
+        let resp = client.post(&endpoint).json(&payload).send().await?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("local ASR {endpoint} failed ({status}): {}", short(&body));
+        }
+        return Ok(extract_transcript(&body));
+    }
+
+    bail!(
+        "no STT backend configured; set STT_API_URL / OPENAI_API_KEY, ASR_API_URL, or OMINIX_API_URL"
+    )
+}
+
+pub async fn synthesize(cfg: &VoiceConfig, args: SynthesizeArgs) -> Result<String> {
+    let text = args.text.trim();
+    if text.is_empty() {
+        bail!("text must not be empty");
+    }
+    let speed = args.speed.unwrap_or(1.0).clamp(0.25, 4.0);
+    let format = normalize_format(args.format.as_deref());
+    let output = resolve_output_path(&cfg.work_dir, args.output_path.as_deref(), format)?;
+    let client = http_client()?;
+
+    if let Some(ref tts_url) = cfg.tts_url {
+        let model = args
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.tts_model);
+        let voice = args
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(cfg.default_voice.as_deref())
+            .unwrap_or("alloy");
+
+        let payload = json!({
+            "model": model,
+            "input": text,
+            "voice": voice,
+            "response_format": format,
+            "speed": speed,
+        });
+        let mut req = client.post(tts_url).json(&payload);
+        if let Some(ref key) = cfg.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err = resp.text().await.unwrap_or_default();
+            bail!("TTS endpoint {tts_url} failed ({status}): {}", short(&err));
+        }
+        let audio = resp.bytes().await?;
+        if audio.len() < MIN_AUDIO_BYTES {
+            bail!("TTS response too small ({} bytes)", audio.len());
+        }
+        write_audio(&output, &audio).await?;
+        return Ok(output.display().to_string());
+    }
+
+    if let Some(ref ominix_base) = cfg.ominix_url {
+        let endpoint = join_v1(ominix_base, "/v1/audio/speech");
+        let voice = args
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(cfg.default_voice.as_deref())
+            .unwrap_or("vivian");
+        let payload = json!({
+            "input": text,
+            "voice": voice,
+            "speed": speed,
+            "response_format": format,
+        });
+        let resp = client.post(&endpoint).json(&payload).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err = resp.text().await.unwrap_or_default();
+            bail!("OminiX TTS {endpoint} failed ({status}): {}", short(&err));
+        }
+        let audio = resp.bytes().await?;
+        if audio.len() < MIN_AUDIO_BYTES {
+            bail!("OminiX TTS response too small ({} bytes)", audio.len());
+        }
+        write_audio(&output, &audio).await?;
+        return Ok(output.display().to_string());
+    }
+
+    if cfg!(target_os = "macos") {
+        let wav_out = output.with_extension("aiff");
+        if let Some(parent) = wav_out.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let status = tokio::process::Command::new("say")
+            .arg("-o")
+            .arg(&wav_out)
+            .arg(text)
+            .status()
+            .await
+            .wrap_err("failed to execute macOS `say`")?;
+        if !status.success() {
+            bail!("macOS `say` exited with {status}");
+        }
+        return Ok(wav_out.display().to_string());
+    }
+
+    bail!("no TTS backend configured; set TTS_API_URL / OPENAI_API_KEY or OMINIX_API_URL")
+}
+
+fn http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(180))
+        .build()?)
+}
+
+async fn write_audio(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(path, bytes).await?;
+    Ok(())
+}
+
+fn resolve_output_path(work_dir: &Path, requested: Option<&str>, ext: &str) -> Result<PathBuf> {
+    if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        return Ok(if p.is_absolute() { p } else { work_dir.join(p) });
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    Ok(work_dir.join(format!("voice-{ts}.{ext}")))
+}
+
+fn normalize_format(raw: Option<&str>) -> &'static str {
+    match raw
+        .map(str::trim)
+        .unwrap_or("mp3")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "wav" => "wav",
+        "opus" => "opus",
+        "aac" => "aac",
+        "flac" => "flac",
+        _ => "mp3",
+    }
+}
+
+fn extract_transcript(raw: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(raw)
+        && let Some(text) = val.get("text").and_then(Value::as_str)
+    {
+        return text.trim().to_string();
+    }
+    raw.trim().to_string()
+}
+
+fn join_v1(base: &str, suffix: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.ends_with("/v1") {
+        format!("{trimmed}{}", suffix.strip_prefix("/v1").unwrap_or(suffix))
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
+fn discover_ominix_url() -> Option<String> {
+    env_non_empty("OMINIX_API_URL").or_else(|| {
+        let home = std::env::var_os("OCTOS_OMINIX_HOME")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)?;
+        for dir in [".ominix", ".OminiX"] {
+            let file = home.join(dir).join("api_url");
+            if let Ok(raw) = std::fs::read_to_string(file) {
+                let url = raw.trim().trim_end_matches('/');
+                if !url.is_empty() {
+                    return Some(url.to_string());
+                }
+            }
+        }
+        None
+    })
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn short(s: &str) -> String {
     s.chars().take(200).collect()
 }
 
-/// POST JSON and return the body, or the server's error.
-fn post(client: &Client, url: &str, body: &Value, timeout: Option<u64>) -> Result<String, String> {
-    let mut request = client.post(url).json(body);
-    if let Some(secs) = timeout {
-        request = request.timeout(Duration::from_secs(secs));
-    }
-    let response = request
-        .send()
-        .map_err(|e| format!("request to {url} failed: {e}"))?;
-    let status = response.status();
-    let body = response.text().unwrap_or_default();
-    if status.is_success() {
-        Ok(body)
-    } else {
-        Err(format!("HTTP {status}: {}", short(&body)))
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub fn transcribe(args: &Value) -> Result<String, String> {
-    let path = required(args, "audio_path")?;
-    let size = std::fs::metadata(&path)
-        .map_err(|e| format!("cannot read {path}: {e}"))?
-        .len();
-    if size == 0 || size > MAX_AUDIO_BYTES {
-        return Err(format!("{path} is {size} bytes; expected 1 byte to 100 MB"));
+    #[test]
+    fn joins_v1_cleanly_without_duplicating() {
+        assert_eq!(
+            join_v1("https://api.openai.com", "/v1/audio/speech"),
+            "https://api.openai.com/v1/audio/speech"
+        );
+        assert_eq!(
+            join_v1("http://127.0.0.1:8000/v1/", "/v1/audio/speech"),
+            "http://127.0.0.1:8000/v1/audio/speech"
+        );
     }
-    let client = client();
-    let url = match env_url("ASR_API_URL") {
-        Some(url) => format!("{url}/v1/audio/transcriptions"),
-        None => format!("{}/v1/audio/asr/qwen3", require_ominix(&client)?),
-    };
-    let audio = std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let body = json!({
-        "file": base64::engine::general_purpose::STANDARD.encode(audio),
-        "language": text(args, "language").unwrap_or_else(|| "Chinese".into()),
-        "response_format": "verbose_json",
-    });
-    let reply: Value = serde_json::from_str(&post(&client, &url, &body, None)?)
-        .map_err(|e| format!("unreadable ASR reply: {e}"))?;
-    let transcript = reply["text"].as_str().unwrap_or("").trim();
-    Ok(match reply["duration"].as_f64() {
-        Some(seconds) if !transcript.is_empty() => {
-            format!("{transcript}\n\n[Audio duration: {seconds:.1}s]")
-        }
-        _ => transcript.to_string(),
-    })
-}
 
-/// Where synthesized audio goes: only the file name of `output_path` is kept,
-/// inside `OCTOS_WORK_DIR` (or the current directory).
-fn output_file(args: &Value) -> PathBuf {
-    let name = text(args, "output_path")
-        .and_then(|p| Some(Path::new(&p).file_name()?.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            format!("tts_{}.wav", now.as_secs())
-        });
-    let dir = std::env::var_os("OCTOS_WORK_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(std::env::temp_dir);
-    let _ = std::fs::create_dir_all(&dir);
-    dir.join(name)
-}
-
-/// Raw 24 kHz 16-bit mono PCM in a WAV header.
-fn wav(pcm: &[u8]) -> Vec<u8> {
-    let rate: u32 = 24_000;
-    let len = pcm.len() as u32;
-    let mut out = Vec::with_capacity(44 + pcm.len());
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + len).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    for field in [
-        16u32.to_le_bytes(),
-        [1, 0, 1, 0],
-        rate.to_le_bytes(),
-        (rate * 2).to_le_bytes(),
-        [2, 0, 16, 0],
-    ] {
-        out.extend_from_slice(&field);
+    #[test]
+    fn extracts_json_or_plain_transcript() {
+        assert_eq!(
+            extract_transcript(r#"{"text":"hello world"}"#),
+            "hello world"
+        );
+        assert_eq!(extract_transcript("plain text\n"), "plain text");
     }
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(pcm);
-    out
-}
-
-/// A usable file: big enough and not all silence.
-fn check_audio(path: &Path) -> Result<u64, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if bytes.len() < MIN_AUDIO_BYTES || bytes[44..].iter().all(|&b| b == 0) {
-        return Err(format!("{} is empty or silent", path.display()));
-    }
-    Ok(bytes.len() as u64)
-}
-
-fn ominix_tts(
-    client: &Client,
-    base: &str,
-    args: &Value,
-    text_in: &str,
-    out: &Path,
-) -> Result<(), String> {
-    let speaker = text(args, "speaker")
-        .or_else(|| text(args, "voice"))
-        .unwrap_or_else(|| "vivian".into());
-    let mut body = json!({
-        "input": text_in,
-        "voice": speaker,
-        "language": text(args, "language").unwrap_or_else(|| "chinese".into()),
-        "response_format": "pcm",
-    });
-    if let Some(prompt) = text(args, "prompt") {
-        body["prompt"] = json!(prompt);
-    }
-    if let Some(speed) = args["speed"].as_f64() {
-        body["speed"] = json!(speed);
-    }
-    let rejected = |why: String| {
-        format!("OminiX TTS rejected voice '{speaker}': {why}. Preset voices: {PRESET_VOICES}.")
-    };
-    let response = client
-        .post(format!("{base}/v1/audio/tts/qwen3"))
-        .json(&body)
-        .send()
-        .map_err(|e| rejected(e.to_string()))?;
-    let status = response.status();
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let mut bytes = Vec::new();
-    let mut response = response;
-    response
-        .read_to_end(&mut bytes)
-        .map_err(|e| rejected(e.to_string()))?;
-    if !status.is_success() {
-        return Err(rejected(format!(
-            "HTTP {status}: {}",
-            short(&String::from_utf8_lossy(&bytes))
-        )));
-    }
-    let audio = if content_type.contains("wav") || bytes.starts_with(b"RIFF") {
-        bytes
-    } else {
-        wav(&bytes)
-    };
-    std::fs::write(out, audio).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
-    check_audio(out).map(drop).map_err(|e| {
-        let _ = std::fs::remove_file(out);
-        rejected(e)
-    })
-}
-
-/// macOS fallback: `say` to AIFF, then `afconvert` to 24 kHz WAV.
-fn say(args: &Value, text_in: &str, out: &Path) -> Result<(), String> {
-    let language = text(args, "language").unwrap_or_default().to_lowercase();
-    let voice = if language.contains("chinese") || language.starts_with("zh") {
-        Some("Tingting")
-    } else if language.contains("japanese") || language.starts_with("ja") {
-        Some("Kyoko")
-    } else if language.contains("korean") || language.starts_with("ko") {
-        Some("Yuna")
-    } else {
-        None
-    };
-    let aiff = out.with_extension("aiff");
-    let mut command = Command::new("say");
-    command.arg("-o").arg(&aiff);
-    if let Some(voice) = voice {
-        command.args(["-v", voice]);
-    }
-    if let Some(speed) = args["speed"].as_f64() {
-        command.args([
-            "-r",
-            &((175.0 * speed).clamp(80.0, 400.0) as u32).to_string(),
-        ]);
-    }
-    let ran = |c: &mut Command| {
-        c.stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
-    let ok = ran(command.arg(text_in))
-        && ran(Command::new("afconvert")
-            .args(["-f", "WAVE", "-d", "LEI16@24000"])
-            .arg(&aiff)
-            .arg(out));
-    let _ = std::fs::remove_file(&aiff);
-    if !ok {
-        return Err("OminiX is not reachable and macOS `say` is not available".into());
-    }
-    check_audio(out).map(drop)
-}
-
-pub fn synthesize(args: &Value) -> Result<String, String> {
-    let text_in = required(args, "text")?;
-    let out = output_file(args);
-    let client = client();
-    let via = match ominix(&client) {
-        Some(base) => {
-            ominix_tts(&client, &base, args, &text_in, &out)?;
-            "OminiX"
-        }
-        None => {
-            say(args, &text_in, &out)?;
-            "macOS say"
-        }
-    };
-    let size = check_audio(&out)?;
-    Ok(format!("Wrote {} ({size} bytes, {via}).", out.display()))
-}
-
-pub fn list_models() -> Result<String, String> {
-    let client = client();
-    let base = require_ominix(&client)?;
-    let get = |path: &str| -> Value {
-        client
-            .get(format!("{base}{path}"))
-            .send()
-            .ok()
-            .and_then(|r| r.json().ok())
-            .unwrap_or(json!({}))
-    };
-    let line = |m: &Value| {
-        format!(
-            "- {} ({})",
-            m["id"].as_str().unwrap_or("?"),
-            m["type"].as_str().unwrap_or("?")
-        )
-    };
-    let mut out = String::from("## Loaded models\n");
-    for model in get("/v1/models")["data"].as_array().into_iter().flatten() {
-        out += &format!("{}\n", line(model));
-    }
-    out += "\n## Catalog\n";
-    for model in get("/v1/models/catalog")["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        let state = if model["downloaded"].as_bool() == Some(true) {
-            "downloaded"
-        } else {
-            "not downloaded"
-        };
-        out += &format!("{} [{state}]\n", line(model));
-    }
-    Ok(out)
-}
-
-fn model_call(path: &str, body: Value, timeout: u64) -> Result<(), String> {
-    let client = client();
-    let base = require_ominix(&client)?;
-    post(&client, &format!("{base}{path}"), &body, Some(timeout)).map(drop)
-}
-
-pub fn download_model(args: &Value) -> Result<String, String> {
-    let id = required(args, "model_id")?;
-    model_call("/v1/models/download", json!({"model_id": id}), 600)?;
-    Ok(format!(
-        "Download started for {id}. Check progress with list_models."
-    ))
-}
-
-pub fn load_model(args: &Value) -> Result<String, String> {
-    let model = required(args, "model")?;
-    let kind = text(args, "model_type").unwrap_or_else(|| "llm".into());
-    model_call(
-        "/v1/models/load",
-        json!({"model": model, "model_type": kind}),
-        120,
-    )?;
-    Ok(format!("Loaded {model} ({kind})."))
-}
-
-pub fn unload_model(args: &Value) -> Result<String, String> {
-    let kind = required(args, "model_type")?;
-    model_call("/v1/models/unload", json!({"model_type": kind}), 120)?;
-    Ok(format!("Unloaded the {kind} model."))
 }
