@@ -1,0 +1,17 @@
+[package]
+name = "octos-voice"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85.0"
+license = "Apache-2.0"
+description = "Voice (TTS/STT) MCP server for Octos"
+repository = "https://github.com/octos-org/octos-voice"
+
+[dependencies]
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde_json = "1"
+
+[profile.release]
+strip = true
+lto = "thin"
