@@ -16,6 +16,7 @@ pub const OMINIX_VOICES: &[&str] = &[
 
 const MAX_AUDIO_BYTES: u64 = 100 * 1024 * 1024;
 const MIN_AUDIO_BYTES: usize = 64;
+const MAX_TTS_CHARS: usize = 16_384;
 
 #[derive(Debug, Clone)]
 pub struct VoiceConfig {
@@ -135,6 +136,7 @@ pub async fn transcribe(cfg: &VoiceConfig, args: TranscribeArgs) -> Result<Strin
     let client = http_client()?;
 
     if let Some(ref stt_url) = cfg.stt_url {
+        validate_endpoint_url(stt_url)?;
         let filename = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -171,6 +173,7 @@ pub async fn transcribe(cfg: &VoiceConfig, args: TranscribeArgs) -> Result<Strin
     }
 
     if let Some(base) = cfg.asr_json_url.as_ref().or(cfg.ominix_url.as_ref()) {
+        validate_endpoint_url(base)?;
         let endpoint = join_v1(base, "/v1/audio/transcriptions");
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         let mut payload = json!({ "file": b64 });
@@ -198,12 +201,16 @@ pub async fn synthesize(cfg: &VoiceConfig, args: SynthesizeArgs) -> Result<Strin
     if text.is_empty() {
         bail!("text must not be empty");
     }
+    if text.chars().count() > MAX_TTS_CHARS {
+        bail!("text exceeds maximum length of {MAX_TTS_CHARS} characters");
+    }
     let speed = args.speed.unwrap_or(1.0).clamp(0.25, 4.0);
     let format = normalize_format(args.format.as_deref());
     let output = resolve_output_path(&cfg.work_dir, args.output_path.as_deref(), format)?;
     let client = http_client()?;
 
     if let Some(ref tts_url) = cfg.tts_url {
+        validate_endpoint_url(tts_url)?;
         let model = args
             .model
             .as_deref()
@@ -244,6 +251,7 @@ pub async fn synthesize(cfg: &VoiceConfig, args: SynthesizeArgs) -> Result<Strin
     }
 
     if let Some(ref ominix_base) = cfg.ominix_url {
+        validate_endpoint_url(ominix_base)?;
         let endpoint = join_v1(ominix_base, "/v1/audio/speech");
         let voice = args
             .voice
@@ -380,6 +388,15 @@ fn env_non_empty(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn validate_endpoint_url(raw: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(raw.trim())
+        .wrap_err_with(|| format!("invalid voice endpoint URL: {raw}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        bail!("voice endpoint must be an http(s) URL with a host: {raw}");
+    }
+    Ok(())
+}
+
 fn short(s: &str) -> String {
     s.chars().take(200).collect()
 }
@@ -387,6 +404,20 @@ fn short(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_config() -> VoiceConfig {
+        VoiceConfig {
+            tts_url: None,
+            stt_url: None,
+            api_key: None,
+            asr_json_url: None,
+            ominix_url: None,
+            tts_model: "gpt-4o-mini-tts".into(),
+            stt_model: "whisper-1".into(),
+            default_voice: None,
+            work_dir: std::env::temp_dir(),
+        }
+    }
 
     #[test]
     fn joins_v1_cleanly_without_duplicating() {
@@ -407,5 +438,112 @@ mod tests {
             "hello world"
         );
         assert_eq!(extract_transcript("plain text\n"), "plain text");
+    }
+
+    #[tokio::test]
+    async fn synthesize_fails_closed_on_empty_oversized_or_invalid_endpoint() {
+        let mut cfg = test_config();
+
+        // Empty / whitespace text rejected
+        let err = synthesize(
+            &cfg,
+            SynthesizeArgs {
+                text: "   \n\t ".into(),
+                voice: None,
+                model: None,
+                format: None,
+                speed: None,
+                output_path: None,
+            },
+        )
+        .await
+        .expect_err("blank text must fail");
+        assert!(err.to_string().contains("empty"), "{err}");
+
+        // Oversized text rejected
+        let err = synthesize(
+            &cfg,
+            SynthesizeArgs {
+                text: "a".repeat(MAX_TTS_CHARS + 1),
+                voice: None,
+                model: None,
+                format: None,
+                speed: None,
+                output_path: None,
+            },
+        )
+        .await
+        .expect_err("oversized text must fail");
+        assert!(err.to_string().contains("maximum length"), "{err}");
+
+        // Invalid / non-http endpoint scheme rejected fail-closed
+        cfg.tts_url = Some("file:///etc/passwd".into());
+        let err = synthesize(
+            &cfg,
+            SynthesizeArgs {
+                text: "hello".into(),
+                voice: None,
+                model: None,
+                format: None,
+                speed: None,
+                output_path: None,
+            },
+        )
+        .await
+        .expect_err("non-http TTS endpoint must fail");
+        assert!(err.to_string().contains("http(s)"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn transcribe_fails_closed_on_missing_empty_or_bad_endpoint() {
+        let mut cfg = test_config();
+
+        // Nonexistent audio file rejected
+        let err = transcribe(
+            &cfg,
+            TranscribeArgs {
+                audio_path: "/nonexistent/octos-voice-missing-audio.wav".into(),
+                language: None,
+                model: None,
+            },
+        )
+        .await
+        .expect_err("missing audio path must fail");
+        assert!(err.to_string().contains("cannot read audio file"), "{err}");
+
+        // Empty (0-byte) audio file rejected
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let empty_file = std::env::temp_dir().join(format!("octos-voice-empty-{nanos}.wav"));
+        std::fs::write(&empty_file, b"").unwrap();
+        let err = transcribe(
+            &cfg,
+            TranscribeArgs {
+                audio_path: empty_file.display().to_string(),
+                language: None,
+                model: None,
+            },
+        )
+        .await
+        .expect_err("0-byte audio must fail");
+        assert!(err.to_string().contains("out of bounds"), "{err}");
+
+        // Non-empty file with invalid STT endpoint rejected fail-closed
+        std::fs::write(&empty_file, b"RIFFfakewavpayload").unwrap();
+        cfg.stt_url = Some("not-a-valid-url".into());
+        let err = transcribe(
+            &cfg,
+            TranscribeArgs {
+                audio_path: empty_file.display().to_string(),
+                language: None,
+                model: None,
+            },
+        )
+        .await
+        .expect_err("invalid STT endpoint must fail");
+        assert!(err.to_string().contains("invalid voice endpoint"), "{err}");
+        let _ = std::fs::remove_file(&empty_file);
     }
 }
